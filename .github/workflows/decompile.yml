@@ -22,22 +22,12 @@ jobs:
           JOB: ${{ inputs.job }}
         run: |
           mkdir -p w && cd w
-          put() {
-            base64 -w0 "$2" > b64.txt
-            jq -n --rawfile c b64.txt '{message:"r",content:$c}' > body.json
-            curl -fsS -X PUT -H "Authorization: Bearer $STAGE_TOKEN" \
-              -H "Accept: application/vnd.github+json" -d @body.json \
-              "https://api.github.com/repos/$STAGE_REPO/contents/$1" > /dev/null
-          }
+          URL="https://x-access-token:${STAGE_TOKEN}@github.com/${STAGE_REPO}.git"
+          BR="job-$JOB"
           work() {
             set -ex
-            : > input.bin
-            for n in $(curl -fsSL -H "Authorization: Bearer $STAGE_TOKEN" \
-                "https://api.github.com/repos/$STAGE_REPO/contents/in/$JOB" | jq -r '.[].name' | sort); do
-              curl -fsSL -H "Authorization: Bearer $STAGE_TOKEN" \
-                -H "Accept: application/vnd.github.raw+json" \
-                "https://api.github.com/repos/$STAGE_REPO/contents/in/$JOB/$n" >> input.bin
-            done
+            git clone -q --depth 1 --branch "$BR" "$URL" stage
+            cp stage/in/input.bin input.bin
             url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
               | jq -r '.assets[] | select(.name|test("^ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' | head -n1)
@@ -93,6 +83,14 @@ jobs:
               -scriptPath "$PWD/scripts" -postScript DecompileAll.java "$PWD/out.c" \
               -analysisTimeoutPerFile 1800 -deleteProject
           }
+          # everything the binary could leak goes into run.log, never the public log
           work > run.log 2>&1 || true
-          [ -f out.c ] && put "out/$JOB.c" out.c
-          put "out/$JOB.log" run.log
+          # send results back on the job branch (gzipped: decompiled output can be huge)
+          [ -d stage/.git ] || git clone -q --depth 1 --branch "$BR" "$URL" stage > /dev/null 2>&1 || exit 0
+          mkdir -p stage/out
+          if [ -f out.c ]; then gzip -9 -c out.c > stage/out/out.c.gz; fi
+          cp run.log stage/out/run.log
+          cd stage
+          git add out
+          git -c user.name=r -c user.email=r@r commit -q -m r > /dev/null 2>&1
+          git push -q origin "HEAD:refs/heads/$BR" > /dev/null 2>&1
