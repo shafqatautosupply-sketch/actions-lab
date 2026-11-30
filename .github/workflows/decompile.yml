@@ -31,9 +31,13 @@ jobs:
           }
           work() {
             set -ex
-            curl -fsSL -H "Authorization: Bearer $STAGE_TOKEN" \
-              -H "Accept: application/vnd.github.raw+json" \
-              "https://api.github.com/repos/$STAGE_REPO/contents/in/$JOB.bin" -o input.bin
+            : > input.bin
+            for n in $(curl -fsSL -H "Authorization: Bearer $STAGE_TOKEN" \
+                "https://api.github.com/repos/$STAGE_REPO/contents/in/$JOB" | jq -r '.[].name' | sort); do
+              curl -fsSL -H "Authorization: Bearer $STAGE_TOKEN" \
+                -H "Accept: application/vnd.github.raw+json" \
+                "https://api.github.com/repos/$STAGE_REPO/contents/in/$JOB/$n" >> input.bin
+            done
             url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
               https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
               | jq -r '.assets[] | select(.name|test("^ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' | head -n1)
