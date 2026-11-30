@@ -1,0 +1,94 @@
+name: decompile
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: opaque job id
+        required: true
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run
+        env:
+          STAGE_TOKEN: ${{ secrets.STAGE_TOKEN }}
+          STAGE_REPO: ${{ secrets.STAGE_REPO }}
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ inputs.job }}
+        run: |
+          mkdir -p w && cd w
+          put() {
+            base64 -w0 "$2" > b64.txt
+            jq -n --rawfile c b64.txt '{message:"r",content:$c}' > body.json
+            curl -fsS -X PUT -H "Authorization: Bearer $STAGE_TOKEN" \
+              -H "Accept: application/vnd.github+json" -d @body.json \
+              "https://api.github.com/repos/$STAGE_REPO/contents/$1" > /dev/null
+          }
+          work() {
+            set -ex
+            curl -fsSL -H "Authorization: Bearer $STAGE_TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/$STAGE_REPO/contents/in/$JOB.bin" -o input.bin
+            url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+              | jq -r '.assets[] | select(.name|test("^ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' | head -n1)
+            curl -fsSL -o ghidra.zip "$url"
+            unzip -q ghidra.zip -d "$HOME"
+            G=$(ls -d $HOME/ghidra_*_PUBLIC)
+            mkdir -p scripts proj
+            cat > scripts/DecompileAll.java <<'EOF'
+          import ghidra.app.script.GhidraScript;
+          import ghidra.app.decompiler.*;
+          import ghidra.program.model.listing.*;
+          import java.io.*;
+
+          public class DecompileAll extends GhidraScript {
+            @Override
+            public void run() throws Exception {
+              File out = new File(getScriptArgs()[0]);
+              DecompInterface ifc = new DecompInterface();
+              ifc.openProgram(currentProgram);
+              try (PrintWriter w = new PrintWriter(new FileWriter(out))) {
+                w.println("// Ghidra: " + currentProgram.getName() + " " + currentProgram.getLanguageID());
+                FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
+                while (it.hasNext() && !monitor.isCancelled()) {
+                  Function f = it.next();
+                  DecompileResults r = ifc.decompileFunction(f, 60, monitor);
+                  w.println("\n// ---- " + f.getName() + " @ " + f.getEntryPoint() + " ----");
+                  if (r.decompileCompleted()) w.println(r.getDecompiledFunction().getC());
+                  else w.println("// decompile failed: " + r.getErrorMessage());
+                }
+              }
+              ifc.dispose();
+            }
+          }
+          EOF
+            cat > thin.py <<'EOF'
+          import struct, sys
+          data = open(sys.argv[1], 'rb').read()
+          if data[:4] == b'\xca\xfe\xba\xbe':
+              n = struct.unpack('>I', data[4:8])[0]
+              archs = [struct.unpack('>5I', data[8+20*i:28+20*i]) for i in range(n)]
+              pick = None
+              for want in (9, 6):
+                  for ct, st, off, size, al in archs:
+                      if ct == 12 and (st & 0xff) == want:
+                          pick = (off, size); break
+                  if pick: break
+              if not pick: pick = (archs[0][2], archs[0][3])
+              data = data[pick[0]:pick[0]+pick[1]]
+          open(sys.argv[2], 'wb').write(data)
+          EOF
+            python3 thin.py input.bin thin.bin
+            "$G/support/analyzeHeadless" proj p -import thin.bin \
+              -scriptPath "$PWD/scripts" -postScript DecompileAll.java "$PWD/out.c" \
+              -analysisTimeoutPerFile 1800 -deleteProject
+          }
+          work > run.log 2>&1 || true
+          [ -f out.c ] && put "out/$JOB.c" out.c
+          put "out/$JOB.log" run.log
