@@ -1,0 +1,101 @@
+name: decompile-wifi
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: opaque job id
+        required: true
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Run
+        env:
+          STAGE_TOKEN: ${{ secrets.STAGE_TOKEN }}
+          STAGE_REPO: ${{ secrets.STAGE_REPO }}
+          GH_TOKEN: ${{ github.token }}
+          JOB: ${{ inputs.job }}
+        run: |
+          mkdir -p w && cd w
+          URL="https://x-access-token:${STAGE_TOKEN}@github.com/${STAGE_REPO}.git"
+          BR="job-$JOB"
+          work() {
+            set -ex
+            git clone -q --depth 1 --branch "$BR" "$URL" stage
+            cp stage/in/input.bin input.bin
+            url=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+              | jq -r '.assets[] | select(.name|test("^ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' | head -n1)
+            curl -fsSL -o ghidra.zip "$url"
+            unzip -q ghidra.zip -d "$HOME"
+            G=$(ls -d $HOME/ghidra_*_PUBLIC)
+            mkdir -p scripts proj
+            cat > scripts/DecompileAll.java <<'EOF'
+          import ghidra.app.script.GhidraScript;
+          import ghidra.app.decompiler.*;
+          import ghidra.program.model.listing.*;
+          import java.io.*;
+
+          public class DecompileAll extends GhidraScript {
+            @Override
+            public void run() throws Exception {
+              File out = new File(getScriptArgs()[0]);
+              DecompInterface ifc = new DecompInterface();
+              ifc.openProgram(currentProgram);
+              try (PrintWriter w = new PrintWriter(new FileWriter(out))) {
+                w.println("// Ghidra: " + currentProgram.getName() + " " + currentProgram.getLanguageID());
+                FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
+                while (it.hasNext() && !monitor.isCancelled()) {
+                  Function f = it.next();
+                  DecompileResults r = ifc.decompileFunction(f, 60, monitor);
+                  w.println("\n// ---- " + f.getName() + " @ " + f.getEntryPoint() + " ----");
+                  if (r.decompileCompleted()) w.println(r.getDecompiledFunction().getC());
+                  else w.println("// decompile failed: " + r.getErrorMessage());
+                }
+              }
+              ifc.dispose();
+            }
+          }
+          EOF
+            cat > thin.py <<'EOF'
+          import struct, sys
+          data = open(sys.argv[1], 'rb').read()
+          # Handle Mach-O fat binary
+          if data[:4] == b'\xca\xfe\xba\xbe':
+              n = struct.unpack('>I', data[4:8])[0]
+              archs = [struct.unpack('>5I', data[8+20*i:28+20*i]) for i in range(n)]
+              pick = None
+              for want in (9, 6):
+                  for ct, st, off, size, al in archs:
+                      if ct == 12 and (st & 0xff) == want:
+                          pick = (off, size); break
+                  if pick: break
+              if not pick: pick = (archs[0][2], archs[0][3])
+              data = data[pick[0]:pick[0]+pick[1]]
+          # Handle Broadcom TRX firmware container ('HDR0')
+          elif data[:4] == b'HDR0':
+              data = data[28:]
+          open(sys.argv[2], 'wb').write(data)
+          EOF
+            python3 thin.py input.bin thin.bin
+            "$G/support/analyzeHeadless" proj p -import thin.bin \
+              -processor "ARM:LE:32:v7" \
+              -scriptPath "$PWD/scripts" -postScript DecompileAll.java "$PWD/out.c" \
+              -analysisTimeoutPerFile 1800 -deleteProject
+          }
+          # everything the binary could leak goes into run.log, never the public log
+          work > run.log 2>&1 || true
+          # send results back on the job branch (gzipped: decompiled output can be huge)
+          [ -d stage/.git ] || git clone -q --depth 1 --branch "$BR" "$URL" stage > /dev/null 2>&1 || exit 0
+          mkdir -p stage/out
+          if [ -f out.c ]; then gzip -9 -c out.c > stage/out/out.c.gz; fi
+          cp run.log stage/out/run.log
+          cd stage
+          git add out
+          git -c user.name=r -c user.email=r@r commit -q -m r > /dev/null 2>&1
+          git push -q origin "HEAD:refs/heads/$BR" > /dev/null 2>&1
