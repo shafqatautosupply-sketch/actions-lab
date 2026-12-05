@@ -38,61 +38,60 @@ jobs:
           sed -i 's/HMAC_CTX[[:space:]]*hmacCTX;/HMAC_CTX *hmacCTX;/' includes/dmg/filevault.h
           sed -i 's/&(info->hmacCTX)/info->hmacCTX/g; s/HMAC_CTX_cleanup(/HMAC_CTX_free(/; s/HMAC_CTX_init(info->hmacCTX);/info->hmacCTX = HMAC_CTX_new();/' dmg/filevault.c
           python3 - <<'PYEOF'
-          def blk(*lines):
-              return "\n".join(lines) + "\n"
           p = "hfs/hfscompress.c"
           s = open(p).read()
-          old1 = blk(
-              '\t\tdata->cached = (uint8_t*) malloc(data->decmpfs->size);',
-              '\t\tactualSize = data->decmpfs->size;',
-              '\t\tuncompress(data->cached, &actualSize, data->decmpfs->data, data->decmpfsSize - sizeof(HFSPlusDecmpfs));',
-              '\t\tif(actualSize != data->decmpfs->size) {',
-              '\t\t\tfprintf(stderr, "decmpfs: size mismatch\\n");',
-              '\t\t}')
-          new1 = blk(
-              '\t\t{',
-              '\t\t\tuint8_t* src = (uint8_t*) data->decmpfs->data;',
-              '\t\t\tsize_t srcLen = data->decmpfsSize - sizeof(HFSPlusDecmpfs);',
-              '\t\t\tsize_t want = data->decmpfs->size;',
-              '\t\t\tdata->cached = (uint8_t*) calloc(want ? want : 1, 1);',
-              '\t\t\tactualSize = want;',
-              '\t\t\tif(srcLen > 0 && src[0] == 0xFF) {',
-              '\t\t\t\tactualSize = srcLen - 1;',
-              '\t\t\t\tif(actualSize > want) actualSize = want;',
-              '\t\t\t\tmemcpy(data->cached, src + 1, actualSize);',
-              '\t\t\t} else if(uncompress(data->cached, &actualSize, src, srcLen) != Z_OK) {',
-              '\t\t\t\tactualSize = 0;',
-              '\t\t\t}',
-              '\t\t\tif(actualSize != want) {',
-              '\t\t\t\tprintf("decmpfs: size mismatch (got %lu want %lu), zero-filled\\n", (unsigned long) actualSize, (unsigned long) want);',
-              '\t\t\t\tactualSize = want;',
-              '\t\t\t}',
-              '\t\t}')
+          old1 = r"""		data->cached = (uint8_t*) malloc(data->decmpfs->size);
+		actualSize = data->decmpfs->size;
+		uncompress(data->cached, &actualSize, data->decmpfs->data, data->decmpfsSize - sizeof(HFSPlusDecmpfs));
+		if(actualSize != data->decmpfs->size) {
+			fprintf(stderr, "decmpfs: size mismatch\n");
+		}
+"""
+          new1 = r"""		{
+			uint8_t* src = (uint8_t*) data->decmpfs->data;
+			size_t srcLen = data->decmpfsSize - sizeof(HFSPlusDecmpfs);
+			size_t want = data->decmpfs->size;
+			data->cached = (uint8_t*) calloc(want ? want : 1, 1);
+			actualSize = want;
+			if(srcLen > 0 && src[0] == 0xFF) {
+				actualSize = srcLen - 1;
+				if(actualSize > want) actualSize = want;
+				memcpy(data->cached, src + 1, actualSize);
+			} else if(uncompress(data->cached, &actualSize, src, srcLen) != Z_OK) {
+				actualSize = 0;
+			}
+			if(actualSize != want) {
+				printf("decmpfs: size mismatch (got %lu want %lu), zero-filled\n", (unsigned long) actualSize, (unsigned long) want);
+				actualSize = want;
+			}
+		}
+"""
           assert old1 in s; s = s.replace(old1, new1)
-          old2 = blk(
-              '\t\tdata->cached = (uint8_t*) malloc(0x10000);',
-              '\t\tactualSize = 0x10000;',
-              '\t\tuncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size);')
-          new2 = blk(
-              '\t\tdata->cached = (uint8_t*) calloc(0x10000, 1);',
-              '\t\tactualSize = 0x10000;',
-              '\t\tif(data->blocks->blocks[block].size > 0 && compressed[0] == 0xFF) {',
-              '\t\t\tactualSize = data->blocks->blocks[block].size - 1;',
-              '\t\t\tif(actualSize > 0x10000) actualSize = 0x10000;',
-              '\t\t\tmemcpy(data->cached, compressed + 1, actualSize);',
-              '\t\t} else if(uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size) != Z_OK) {',
-              '\t\t\tprintf("decmpfs: block %u failed, zero-filled\\n", block);',
-              '\t\t\tactualSize = 0x10000;',
-              '\t\t}')
+          old2 = r"""		data->cached = (uint8_t*) malloc(0x10000);
+		actualSize = 0x10000;
+		uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size);
+"""
+          new2 = r"""		data->cached = (uint8_t*) calloc(0x10000, 1);
+		actualSize = 0x10000;
+		if(data->blocks->blocks[block].size > 0 && compressed[0] == 0xFF) {
+			actualSize = data->blocks->blocks[block].size - 1;
+			if(actualSize > 0x10000) actualSize = 0x10000;
+			memcpy(data->cached, compressed + 1, actualSize);
+		} else if(uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size) != Z_OK) {
+			printf("decmpfs: block %u failed, zero-filled\n", block);
+			actualSize = 0x10000;
+		}
+"""
           assert old2 in s; s = s.replace(old2, new2)
-          old3 = blk('\t\tuint32_t block = location / 0x10000;')
-          new3 = blk(
-              '\t\tuint32_t block = location / 0x10000;',
-              '\t\tif(data->blocks == NULL || block >= data->blocks->numBlocks) {',
-              '\t\t\tprintf("decmpfs: read past blocks, zero-filling\\n");',
-              '\t\t\tmemset(buffer, 0, size);',
-              '\t\t\treturn TRUE;',
-              '\t\t}')
+          old3 = r"""		uint32_t block = location / 0x10000;
+"""
+          new3 = r"""		uint32_t block = location / 0x10000;
+		if(data->blocks == NULL || block >= data->blocks->numBlocks) {
+			printf("decmpfs: read past blocks, zero-filling\n");
+			memset(buffer, 0, size);
+			return TRUE;
+		}
+"""
           assert old3 in s; s = s.replace(old3, new3)
           open(p, "w").write(s)
           print("patched")
@@ -107,37 +106,39 @@ jobs:
           rm fw.ipsw
           ls ipsw
 
-      - name: Get firmware keys
+      - name: Write firmware keys (public keys for iPhone4,1 10B329)
         run: |
           mkdir -p keys
-          python3 - <<'PYEOF'
-          # Uses keys/iPhone4,1_10B329.json if it already exists in the repo.
-          # Otherwise tries to scrape the Apple Wiki and saves the result there.
-          import json, os, re, sys, urllib.parse, urllib.request
-          saved = "keys/iPhone4,1_10B329.json"
-          if os.path.exists(saved):
-              print("using committed", saved)
-              sys.exit(0)
-          def api(**p):
-              p["format"] = "json"
-              url = "https://theapplewiki.com/api.php?" + urllib.parse.urlencode(p)
-              req = urllib.request.Request(url, headers={"User-Agent": "ios-port-research/1.0"})
-              return json.load(urllib.request.urlopen(req, timeout=60))
-          hits = api(action="query", list="search", srsearch="10B329 iPhone4,1", srlimit=20)["query"]["search"]
-          keys = {}
-          for h in hits:
-              t = h["title"]
-              if "10B329" not in t or "iPhone4,1" not in t:
-                  continue
-              pages = api(action="query", prop="revisions", rvprop="content", rvslots="main", titles=t)["query"]["pages"]
-              text = next(iter(pages.values()))["revisions"][0]["slots"]["main"]["*"]
-              for name, kind, val in re.findall(r"\|\s*(\w+?)(IV|Key)\s*=\s*([0-9a-fA-F]{16,})", text):
-                  keys.setdefault(name.lower(), {})[kind.lower()] = val
-              print("parsed", t, "->", sorted(keys))
-          if not keys:
-              sys.exit("no keys found: create " + saved + " by hand (see format in the workflow notes)")
-          json.dump(keys, open(saved, "w"), indent=1)
-          PYEOF
+          # Apple Wiki page: Keys:BrightonMaps 10B329 (iPhone4,1). An existing keys file in the repo wins.
+          [ -f keys/iPhone4,1_10B329.json ] || cat > keys/iPhone4,1_10B329.json <<'KEYEOF'
+          {
+           "ibss": {
+            "iv": "d3fe01e99bd0967e80dccfc0739f93d5",
+            "key": "35343d5139e0313c81ee59dbae292da26e739ed75b3da5db9da7d4d26046498c"
+           },
+           "ibec": {
+            "iv": "1f12075441b7f193c5967c51ede025bf",
+            "key": "aba0d7f3e2d40d2a0039a36086c469e25e1eafb2fee2f50e36a3e5f7cd4d89c9"
+           },
+           "iboot": {
+            "iv": "e8744b87c6b4c134c00432a5b8af302b",
+            "key": "7b2764a96f1ab43ebc73e2167c774cefaed671d5c4522bae12d7e0e9da3e7e3a"
+           },
+           "llb": {
+            "iv": "987a00a2199c95adae71cd6309d1ff36",
+            "key": "26b00b429d2d38004480d89a90f53942ccb1f1e96acd0729e1729f797d705e09"
+           },
+           "devicetree": {
+            "iv": "fabb698a3b2e845d7ad6849fbc067870",
+            "key": "bd500bdc2a66aba636311037b9bd2b6ab3bd7374542352225d5be0c23998dd84"
+           },
+           "kernelcache": {
+            "iv": "8a2c03ef8a0e45947780cdde01be40fb",
+            "key": "a374109c958957200f879f7b6ef34437fbde1a9f178b7c2412755cf9a3ed2d72"
+           }
+          }
+          KEYEOF
+          python3 -c "import json; print(sorted(json.load(open('keys/iPhone4,1_10B329.json'))))"
 
       - name: Decrypt boot images, kernelcache and dump DeviceTree
         run: |
