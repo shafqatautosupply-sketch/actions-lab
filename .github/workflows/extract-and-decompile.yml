@@ -38,60 +38,61 @@ jobs:
           sed -i 's/HMAC_CTX[[:space:]]*hmacCTX;/HMAC_CTX *hmacCTX;/' includes/dmg/filevault.h
           sed -i 's/&(info->hmacCTX)/info->hmacCTX/g; s/HMAC_CTX_cleanup(/HMAC_CTX_free(/; s/HMAC_CTX_init(info->hmacCTX);/info->hmacCTX = HMAC_CTX_new();/' dmg/filevault.c
           python3 - <<'PYEOF'
+          def blk(*lines):
+              return "\n".join(lines) + "\n"
           p = "hfs/hfscompress.c"
           s = open(p).read()
-          old1 = r"""		data->cached = (uint8_t*) malloc(data->decmpfs->size);
-		actualSize = data->decmpfs->size;
-		uncompress(data->cached, &actualSize, data->decmpfs->data, data->decmpfsSize - sizeof(HFSPlusDecmpfs));
-		if(actualSize != data->decmpfs->size) {
-			fprintf(stderr, "decmpfs: size mismatch\n");
-		}
-"""
-          new1 = r"""		{
-			uint8_t* src = (uint8_t*) data->decmpfs->data;
-			size_t srcLen = data->decmpfsSize - sizeof(HFSPlusDecmpfs);
-			size_t want = data->decmpfs->size;
-			data->cached = (uint8_t*) calloc(want ? want : 1, 1);
-			actualSize = want;
-			if(srcLen > 0 && src[0] == 0xFF) {
-				actualSize = srcLen - 1;
-				if(actualSize > want) actualSize = want;
-				memcpy(data->cached, src + 1, actualSize);
-			} else if(uncompress(data->cached, &actualSize, src, srcLen) != Z_OK) {
-				actualSize = 0;
-			}
-			if(actualSize != want) {
-				printf("decmpfs: size mismatch (got %lu want %lu), zero-filled\n", (unsigned long) actualSize, (unsigned long) want);
-				actualSize = want;
-			}
-		}
-"""
+          old1 = blk(
+              '\t\tdata->cached = (uint8_t*) malloc(data->decmpfs->size);',
+              '\t\tactualSize = data->decmpfs->size;',
+              '\t\tuncompress(data->cached, &actualSize, data->decmpfs->data, data->decmpfsSize - sizeof(HFSPlusDecmpfs));',
+              '\t\tif(actualSize != data->decmpfs->size) {',
+              '\t\t\tfprintf(stderr, "decmpfs: size mismatch\\n");',
+              '\t\t}')
+          new1 = blk(
+              '\t\t{',
+              '\t\t\tuint8_t* src = (uint8_t*) data->decmpfs->data;',
+              '\t\t\tsize_t srcLen = data->decmpfsSize - sizeof(HFSPlusDecmpfs);',
+              '\t\t\tsize_t want = data->decmpfs->size;',
+              '\t\t\tdata->cached = (uint8_t*) calloc(want ? want : 1, 1);',
+              '\t\t\tactualSize = want;',
+              '\t\t\tif(srcLen > 0 && src[0] == 0xFF) {',
+              '\t\t\t\tactualSize = srcLen - 1;',
+              '\t\t\t\tif(actualSize > want) actualSize = want;',
+              '\t\t\t\tmemcpy(data->cached, src + 1, actualSize);',
+              '\t\t\t} else if(uncompress(data->cached, &actualSize, src, srcLen) != Z_OK) {',
+              '\t\t\t\tactualSize = 0;',
+              '\t\t\t}',
+              '\t\t\tif(actualSize != want) {',
+              '\t\t\t\tprintf("decmpfs: size mismatch (got %lu want %lu), zero-filled\\n", (unsigned long) actualSize, (unsigned long) want);',
+              '\t\t\t\tactualSize = want;',
+              '\t\t\t}',
+              '\t\t}')
           assert old1 in s; s = s.replace(old1, new1)
-          old2 = r"""		data->cached = (uint8_t*) malloc(0x10000);
-		actualSize = 0x10000;
-		uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size);
-"""
-          new2 = r"""		data->cached = (uint8_t*) calloc(0x10000, 1);
-		actualSize = 0x10000;
-		if(data->blocks->blocks[block].size > 0 && compressed[0] == 0xFF) {
-			actualSize = data->blocks->blocks[block].size - 1;
-			if(actualSize > 0x10000) actualSize = 0x10000;
-			memcpy(data->cached, compressed + 1, actualSize);
-		} else if(uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size) != Z_OK) {
-			printf("decmpfs: block %u failed, zero-filled\n", block);
-			actualSize = 0x10000;
-		}
-"""
+          old2 = blk(
+              '\t\tdata->cached = (uint8_t*) malloc(0x10000);',
+              '\t\tactualSize = 0x10000;',
+              '\t\tuncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size);')
+          new2 = blk(
+              '\t\tdata->cached = (uint8_t*) calloc(0x10000, 1);',
+              '\t\tactualSize = 0x10000;',
+              '\t\tif(data->blocks->blocks[block].size > 0 && compressed[0] == 0xFF) {',
+              '\t\t\tactualSize = data->blocks->blocks[block].size - 1;',
+              '\t\t\tif(actualSize > 0x10000) actualSize = 0x10000;',
+              '\t\t\tmemcpy(data->cached, compressed + 1, actualSize);',
+              '\t\t} else if(uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size) != Z_OK) {',
+              '\t\t\tprintf("decmpfs: block %u failed, zero-filled\\n", block);',
+              '\t\t\tactualSize = 0x10000;',
+              '\t\t}')
           assert old2 in s; s = s.replace(old2, new2)
-          old3 = r"""		uint32_t block = location / 0x10000;
-"""
-          new3 = r"""		uint32_t block = location / 0x10000;
-		if(data->blocks == NULL || block >= data->blocks->numBlocks) {
-			printf("decmpfs: read past blocks, zero-filling\n");
-			memset(buffer, 0, size);
-			return TRUE;
-		}
-"""
+          old3 = blk('\t\tuint32_t block = location / 0x10000;')
+          new3 = blk(
+              '\t\tuint32_t block = location / 0x10000;',
+              '\t\tif(data->blocks == NULL || block >= data->blocks->numBlocks) {',
+              '\t\t\tprintf("decmpfs: read past blocks, zero-filling\\n");',
+              '\t\t\tmemset(buffer, 0, size);',
+              '\t\t\treturn TRUE;',
+              '\t\t}')
           assert old3 in s; s = s.replace(old3, new3)
           open(p, "w").write(s)
           print("patched")
