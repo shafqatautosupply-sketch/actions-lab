@@ -1,0 +1,22 @@
+name: Quick Build & Test
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run build script
+        run: |
+          echo "Compiling target..."
+          mkdir -p dist
+          echo "v1.0.0-build" > dist/version.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: dist/version.txt
