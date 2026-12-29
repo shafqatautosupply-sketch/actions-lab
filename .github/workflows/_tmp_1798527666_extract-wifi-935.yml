@@ -1,0 +1,131 @@
+name: Extract iOS 9.3.5 WiFi Firmware
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  IPSW_URL: https://secure-appldnld.apple.com/iOS9.3.5/031-73068-20160825-6A2B99DE-6711-11E6-BB8F-133834D2D062/iPhone4,1_9.3.5_13G36_Restore.ipsw
+  ROOTFS_DMG: 058-48374-036.dmg
+  ROOTFS_KEY: 677d05afbb9a1eaa5f5e353829df15c4a5a6a2f7c2f354dadbff11e4aad7e97bf8f9275d
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libssl-dev zlib1g-dev libbz2-dev rsync
+          pip install pycryptodome
+
+      - name: Build libdmg-hfsplus (patched for OpenSSL 3)
+        run: |
+          git clone --depth 1 https://github.com/planetbeing/libdmg-hfsplus ld
+          cd ld
+          sed -i 's/HMAC_CTX[[:space:]]*hmacCTX;/HMAC_CTX *hmacCTX;/' includes/dmg/filevault.h
+          sed -i 's/&(info->hmacCTX)/info->hmacCTX/g; s/HMAC_CTX_cleanup(/HMAC_CTX_free(/; s/HMAC_CTX_init(info->hmacCTX);/info->hmacCTX = HMAC_CTX_new();/' dmg/filevault.c
+          python3 - <<'PYEOF'
+          def blk(*lines):
+              return "\n".join(lines) + "\n"
+          p = "hfs/hfscompress.c"
+          s = open(p).read()
+          old1 = blk(
+              '\t\tdata->cached = (uint8_t*) malloc(data->decmpfs->size);',
+              '\t\tactualSize = data->decmpfs->size;',
+              '\t\tuncompress(data->cached, &actualSize, data->decmpfs->data, data->decmpfsSize - sizeof(HFSPlusDecmpfs));',
+              '\t\tif(actualSize != data->decmpfs->size) {',
+              '\t\t\tfprintf(stderr, "decmpfs: size mismatch\\n");',
+              '\t\t}')
+          new1 = blk(
+              '\t\t{',
+              '\t\t\tuint8_t* src = (uint8_t*) data->decmpfs->data;',
+              '\t\t\tsize_t srcLen = data->decmpfsSize - sizeof(HFSPlusDecmpfs);',
+              '\t\t\tsize_t want = data->decmpfs->size;',
+              '\t\t\tdata->cached = (uint8_t*) calloc(want ? want : 1, 1);',
+              '\t\t\tactualSize = want;',
+              '\t\t\tif(srcLen > 0 && src[0] == 0xFF) {',
+              '\t\t\t\tactualSize = srcLen - 1;',
+              '\t\t\t\tif(actualSize > want) actualSize = want;',
+              '\t\t\t\tmemcpy(data->cached, src + 1, actualSize);',
+              '\t\t\t} else if(uncompress(data->cached, &actualSize, src, srcLen) != Z_OK) {',
+              '\t\t\t\tactualSize = 0;',
+              '\t\t\t}',
+              '\t\t\tif(actualSize != want) {',
+              '\t\t\t\tprintf("decmpfs: size mismatch (got %lu want %lu), zero-filled\\n", (unsigned long) actualSize, (unsigned long) want);',
+              '\t\t\t\tactualSize = want;',
+              '\t\t\t}',
+              '\t\t}')
+          assert old1 in s; s = s.replace(old1, new1)
+          old2 = blk(
+              '\t\tdata->cached = (uint8_t*) malloc(0x10000);',
+              '\t\tactualSize = 0x10000;',
+              '\t\tuncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size);')
+          new2 = blk(
+              '\t\tdata->cached = (uint8_t*) calloc(0x10000, 1);',
+              '\t\tactualSize = 0x10000;',
+              '\t\tif(data->blocks->blocks[block].size > 0 && compressed[0] == 0xFF) {',
+              '\t\t\tactualSize = data->blocks->blocks[block].size - 1;',
+              '\t\t\tif(actualSize > 0x10000) actualSize = 0x10000;',
+              '\t\t\tmemcpy(data->cached, compressed + 1, actualSize);',
+              '\t\t} else if(uncompress(data->cached, &actualSize, compressed, data->blocks->blocks[block].size) != Z_OK) {',
+              '\t\t\tprintf("decmpfs: block %u failed, zero-filled\\n", block);',
+              '\t\t\tactualSize = 0x10000;',
+              '\t\t}')
+          assert old2 in s; s = s.replace(old2, new2)
+          old3 = blk('\t\tuint32_t block = location / 0x10000;')
+          new3 = blk(
+              '\t\tuint32_t block = location / 0x10000;',
+              '\t\tif(data->blocks == NULL || block >= data->blocks->numBlocks) {',
+              '\t\t\tprintf("decmpfs: read past blocks, zero-filling\\n");',
+              '\t\t\tmemset(buffer, 0, size);',
+              '\t\t\treturn TRUE;',
+              '\t\t}')
+          assert old3 in s; s = s.replace(old3, new3)
+          open(p, "w").write(s)
+          print("patched")
+          PYEOF
+          mkdir b && cd b && cmake .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 && make -j4 dmg-bin hfsplus
+
+      - name: Download and unzip the IPSW
+        run: |
+          curl -fL -o fw.ipsw "$IPSW_URL"
+          mkdir ipsw
+          unzip -q fw.ipsw -d ipsw
+          rm fw.ipsw
+
+      - name: Decrypt root filesystem and extract WiFi firmware
+        run: |
+          ./ld/b/dmg/dmg extract "ipsw/$ROOTFS_DMG" rootfs.hfs -k "$ROOTFS_KEY"
+          mkdir rootfs
+          ./ld/b/hfs/hfsplus rootfs.hfs extractall / rootfs > extract.log
+          
+          mkdir -p extracted_wifi
+          
+          # Copy wifi firmware directory
+          if [ -d "rootfs/usr/share/firmware/wifi" ]; then
+            mkdir -p extracted_wifi/usr/share/firmware
+            cp -r rootfs/usr/share/firmware/wifi extracted_wifi/usr/share/firmware/
+          fi
+          
+          # Copy Broadcom / WLAN kernel extensions
+          if [ -d "rootfs/System/Library/Extensions" ]; then
+            mkdir -p extracted_wifi/System/Library/Extensions
+            find rootfs/System/Library/Extensions -name "*WLAN*" -o -name "*Broadcom*" -o -name "*AppleBC*" | while read -r kext; do
+              if [ -e "$kext" ]; then
+                mkdir -p "extracted_wifi/$(dirname "${kext#rootfs/}")"
+                cp -r "$kext" "extracted_wifi/${kext#rootfs/}"
+              fi
+            done
+          fi
+
+          ls -R extracted_wifi
+
+      - name: Upload extracted WiFi firmware as Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-9.3.5-wifi-firmware
+          path: extracted_wifi/
