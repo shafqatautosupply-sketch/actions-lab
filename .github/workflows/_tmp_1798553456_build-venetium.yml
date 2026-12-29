@@ -1,0 +1,105 @@
+name: Build Venetium-iOS
+
+# The engine is Chromium, compiled twice on armv7 (about 55 CPU-hours each)
+# and needing about 60 GB of disk. GitHub-hosted runners stop a job after
+# 6 hours, so this needs a self-hosted x86_64 Ubuntu runner with passwordless
+# sudo. ~/vi stays on that machine, so a re-run resumes where it stopped.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Label of your self-hosted x86_64 Ubuntu runner'
+        required: true
+        default: 'self-hosted'
+      ref:
+        description: 'Venetium-iOS branch, tag or commit (empty = default branch)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
+    timeout-minutes: 7200
+    env:
+      VI_ARCH: armv7
+    steps:
+      - name: Check the machine
+        run: |
+          [ "$(uname -m)" = x86_64 ] || { echo "::error::needs an x86_64 host"; exit 1; }
+          mem=$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)
+          disk=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
+          echo "cpus=$(nproc) ram=${mem}GB free=${disk}GB"
+          [ "$mem" -ge 7 ] || { echo "::error::needs at least 8 GB RAM, 16 GB advised"; exit 1; }
+          if [ ! -d "$HOME/vi/src" ] && [ "$disk" -lt 70 ]; then
+            echo "::error::needs about 70 GB free disk, found ${disk} GB"; exit 1
+          fi
+          # Blink's largest files take over 1 GB per compiler: limit jobs by RAM.
+          jobs=$(( mem * 10 / 15 ))
+          [ "$jobs" -lt "$(nproc)" ] || jobs=$(nproc)
+          echo "VI_JOBS=$jobs" >> "$GITHUB_ENV"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Checkout Venetium-iOS
+        uses: actions/checkout@v4
+        with:
+          repository: Computershik73/Venetium-iOS
+          ref: ${{ inputs.ref }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libc6-i386 lib32gcc-s1 lib32stdc++6 libtinfo6 libxml2 \
+            ninja-build python3 git curl xz-utils perl rsync zip unzip \
+            build-essential fakeroot dpkg-dev
+
+      - name: Setup Theos
+        run: |
+          [ -f "$THEOS/makefiles/common.mk" ] || {
+            rm -rf "$THEOS"
+            git clone --depth 1 --recursive --shallow-submodules \
+              https://github.com/theos/theos.git "$THEOS"
+          }
+
+          # The Linux iPhone toolchain (clang, ld64, ldid, otool).
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/ld" ]; then
+            curl -fL --retry 5 -o /tmp/toolchain.tar.xz \
+              https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz
+            mkdir -p "$THEOS/toolchain"
+            tar -xJf /tmp/toolchain.tar.xz -C "$THEOS/toolchain"
+            rm /tmp/toolchain.tar.xz
+          fi
+
+          # theos' patched SDKs: 16.5 to link against, 9.3 to package with.
+          if [ ! -f "$THEOS/sdks/iPhoneOS9.3.sdk/usr/lib/crt1.3.1.o" ] ||
+             [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk/System" ]; then
+            rm -rf /tmp/sdks "$THEOS"/sdks/iPhoneOS{9.3,16.5}.sdk
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+            git -C /tmp/sdks sparse-checkout set iPhoneOS9.3.sdk iPhoneOS16.5.sdk
+            mkdir -p "$THEOS/sdks"
+            cp -a /tmp/sdks/iPhoneOS9.3.sdk /tmp/sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+            rm -rf /tmp/sdks
+          fi
+
+      - name: Build the engine and ad-block lists
+        run: bash tools/build-all.sh
+
+      - name: Check imports
+        run: |
+          source tools/env.sh
+          python3 tools/check-imports.py --sdk "$VI_SDK" "$VI_SRC/$VI_OUT/Venetium"
+
+      - name: Package with Theos
+        run: |
+          rm -rf app/packages
+          make -C app package ipa FINALPACKAGE=1 VI_OUT="$HOME/vi/src/out/armv7"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: venetium-ios-armv7
+          if-no-files-found: error
+          path: |
+            app/packages/*.deb
+            app/packages/*.ipa
