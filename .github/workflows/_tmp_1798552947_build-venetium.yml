@@ -1,0 +1,65 @@
+name: Build Venetium-iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'Target Architecture (armv7 or arm64)'
+        required: true
+        default: 'armv7'
+        type: choice
+        options:
+          - armv7
+          - arm64
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libc6-i386 lib32gcc-s1 lib32stdc++6 \
+            ninja-build python3 python3-pip git curl xz-utils \
+            build-essential dpkg-dev ldid
+
+      - name: Setup Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git ~/theos
+          mkdir -p ~/theos/sdks
+          
+          # Download required SDKs (iPhoneOS9.3.sdk and iPhoneOS16.5.sdk)
+          git clone --depth 1 https://github.com/xybp888/iOS-SDKs.git /tmp/sdks
+          cp -r /tmp/sdks/iPhoneOS9.3.sdk ~/theos/sdks/
+          cp -r /tmp/sdks/iPhoneOS16.5.sdk ~/theos/sdks/
+          rm -rf /tmp/sdks
+
+      - name: Run Venetium-iOS Build All
+        env:
+          VI_ARCH: ${{ github.event.inputs.arch || 'armv7' }}
+          THEOS: /home/runner/theos
+        run: |
+          bash tools/build-all.sh
+          bash tools/build-filters.sh
+
+      - name: Package with Theos
+        env:
+          VI_ARCH: ${{ github.event.inputs.arch || 'armv7' }}
+          THEOS: /home/runner/theos
+          VI_OUT: /home/runner/vi/src/out/${{ github.event.inputs.arch || 'armv7' }}
+        run: |
+          cd app
+          make package FINALPACKAGE=1
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: venetium-ios-${{ github.event.inputs.arch || 'armv7' }}
+          path: |
+            app/packages/*.deb
+            app/packages/*.ipa
